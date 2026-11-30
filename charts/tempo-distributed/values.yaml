@@ -7,7 +7,7 @@ xscaler:
   # -- Registry for the default xscaler engine image. Used when no registry is set for it.
   engineRegistry: ghcr.io
   # -- Tag for the default xscaler engine image. Used when no tag is set for it.
-  engineTag: 3.1.1-xs.0
+  engineTag: 3.1.1-xs.4
 
 global:
   image:
@@ -48,7 +48,7 @@ global:
   # scope: admin-api, compactor, distributor, enterprise-federation-frontend, gateway, ingester, memcached, metrics-generator, querier, query-frontend, tokengen
   extraEnvFrom: []
   # -- Common args to add to all pods directly managed by this chart.
-  # scope: admin-api, compactor, distributor, enterprise-federation-frontend, gateway, ingester, memcached, metrics-generator, querier, query-frontend, tokengen
+  # scope: admin-api, compactor, distributor, enterprise-federation-frontend, gateway, ingester, metrics-generator, querier, query-frontend, tokengen
   extraArgs: []
   # -- Global storage class to be used for persisted components
   storageClass: null
@@ -107,7 +107,9 @@ tempo:
   podAnnotations: {}
   # -- The number of old ReplicaSets to retain to allow rollback
   revisionHistoryLimit: 10
-  # -- SecurityContext holds container-level security attributes and common container settings
+  # -- SecurityContext holds container-level security attributes and common container settings.
+  # Applies to every Tempo container, the gateway, memcached and the memcached exporter.
+  # A component-level `containerSecurityContext` replaces it as a whole.
   securityContext:
     runAsNonRoot: true
     runAsUser: 1000
@@ -117,9 +119,16 @@ tempo:
       drop:
         - ALL
     readOnlyRootFilesystem: true
-  # -- podSecurityContext holds pod-level security attributes and common container settings
+    seccompProfile:
+      type: RuntimeDefault
+  # -- podSecurityContext holds pod-level security attributes and common container settings.
+  # Applies to every Tempo pod, the gateway and memcached.
+  # A component-level `podSecurityContext` replaces it as a whole.
   podSecurityContext:
     fsGroup: 1000
+    runAsNonRoot: true
+    seccompProfile:
+      type: RuntimeDefault
   # -- Structured tempo configuration
   structuredConfig: {}
   # -- Memberlist service configuration.
@@ -190,9 +199,12 @@ defaults:
   # `tempo.livenessProbe` and `<component>.livenessProbe` are deep-merged over it, in that order.
   # A handler (`httpGet`, `tcpSocket`, `exec`, `grpc`) set at a higher level replaces an inherited handler of a different type.
   # Set `enabled: false` at any level to disable the probe; a higher level can set `enabled: true` to restore it.
+  # It calls `/status/version`, which answers as soon as the HTTP server is up, rather than `/ready`, because `/ready`
+  # also fails while a component is healthy but not ready for traffic: a live-store replaying its WAL and catching up
+  # with Kafka, or a query-frontend with no querier connected. A liveness probe on `/ready` restarts those pods instead.
   livenessProbe:
     httpGet:
-      path: /ready
+      path: /status/version
       port: http-metrics
     initialDelaySeconds: 60
     timeoutSeconds: 5
@@ -730,8 +742,10 @@ backendScheduler:
           block_retention: 48h
           # Duration to keep blocks that have been compacted elsewhere
           compacted_block_retention: 1h
-          # -- The time between compaction cycles
-          compaction_cycle: 30s
+          # `compaction_cycle` and `max_time_per_tenant` are no longer rendered by default. Tempo only
+          # read them in the ring-based compaction loop, which no component starts since Tempo 3.0;
+          # the backend-scheduler and backend-workers do not use them. Set them here only if you run an
+          # image that still needs them.
           # -- Blocks in this time window will be compacted together
           compaction_window: 1h
           # -- Maximum size of a compacted block in bytes
@@ -742,8 +756,6 @@ backendScheduler:
           max_block_bytes: 107374182400
           # -- Maximum number of traces in a compacted block. WARNING: Deprecated. Use max_block_bytes instead.
           max_compaction_objects: 6000000
-          # -- The maximum amount of time to spend compacting a single tenant before moving to the next
-          max_time_per_tenant: 5m
           # -- Number of tenants to process in parallel during retention
           retention_concurrency: 10
         # -- Maximum number of compaction jobs to create per tenant
@@ -1627,7 +1639,12 @@ queryFrontend:
       # max_result_limit: 262144 maximum number of results returned by search requests
     # -- Trace by ID lookup configuration
     trace_by_id:
-      # -- The number of shards to split a trace by ID query into.
+      # -- Number of blocks per shard of a trace by ID query (Tempo 3.1+). The number of shards follows
+      # the number of blocks in the queried time range, capped by `max_outstanding_per_tenant`. Unset
+      # uses Tempo's default of 30. Set to 0 to use the fixed `query_shards` instead.
+      blocks_per_shard: null
+      # -- Fixed number of shards to split a trace by ID query into. Since Tempo 3.1 it only applies
+      # when `blocks_per_shard` is 0.
       query_shards: 50
     metrics:
       # -- The number of concurrent jobs to execute when querying the backend.
@@ -1831,6 +1848,8 @@ queryFrontend:
   appProtocol:
     # -- Set the optional gRPC service protocol. Ex: "grpc", "http2" or "https"
     grpc: null
+    # -- Set the optional HTTP service protocol. Ex: "http2" to let Grafana stream over the HTTP port through a service mesh. Requires streamOverHTTPEnabled: true, Tempo only serves HTTP/2 (h2c) on this port then
+    http: null
   mcp_server:
     # -- Enables Tempo MCP Server
     enabled: false
@@ -2126,11 +2145,15 @@ config: |
         compaction:
           block_retention: {{ .Values.backendScheduler.config.provider.compaction.compaction.block_retention }}
           compacted_block_retention: {{ .Values.backendScheduler.config.provider.compaction.compaction.compacted_block_retention }}
-          compaction_cycle: {{ .Values.backendScheduler.config.provider.compaction.compaction.compaction_cycle }}
+          {{- with .Values.backendScheduler.config.provider.compaction.compaction.compaction_cycle }}
+          compaction_cycle: {{ . }}
+          {{- end }}
           compaction_window: {{ .Values.backendScheduler.config.provider.compaction.compaction.compaction_window }}
           max_block_bytes: {{ .Values.backendScheduler.config.provider.compaction.compaction.max_block_bytes }}
           max_compaction_objects: {{ .Values.backendScheduler.config.provider.compaction.compaction.max_compaction_objects }}
-          max_time_per_tenant: {{ .Values.backendScheduler.config.provider.compaction.compaction.max_time_per_tenant }}
+          {{- with .Values.backendScheduler.config.provider.compaction.compaction.max_time_per_tenant }}
+          max_time_per_tenant: {{ . }}
+          {{- end }}
           retention_concurrency: {{ .Values.backendScheduler.config.provider.compaction.compaction.retention_concurrency }}
         max_jobs_per_tenant: {{ .Values.backendScheduler.config.provider.compaction.max_jobs_per_tenant }}
         min_input_blocks: {{ .Values.backendScheduler.config.provider.compaction.min_input_blocks }}
@@ -2294,7 +2317,12 @@ config: |
       max_result_limit: {{ . }}
       {{- end }}
     trace_by_id:
-      query_shards: {{ .Values.queryFrontend.config.trace_by_id.query_shards }}
+      {{- with .Values.queryFrontend.config.trace_by_id }}
+      {{- if not (kindIs "invalid" .blocks_per_shard) }}
+      blocks_per_shard: {{ .blocks_per_shard }}
+      {{- end }}
+      query_shards: {{ .query_shards }}
+      {{- end }}
     metrics:
       concurrent_jobs:  {{ .Values.queryFrontend.config.metrics.concurrent_jobs }}
       target_bytes_per_job:  {{ .Values.queryFrontend.config.metrics.target_bytes_per_job }}
@@ -2588,7 +2616,8 @@ server:
 # Multiple caches can be created and assigned roles which determine how they are used by Tempo.
 # https://grafana.com/docs/tempo/latest/configuration/#cache
 # When memcached.enabled is true (the default), the cache.caches list is auto-generated from the
-# memcached and per-role memcached sections (memcachedBloom, memcachedParquetFooter, memcachedFrontendSearch).
+# memcached and per-role memcached sections (memcachedBloom, memcachedParquetFooter, memcachedFrontendSearch,
+# memcachedParquetPage).
 # When memcached.enabled is false, this block is passed through verbatim to allow configuring external caches.
 cache:
   caches:
@@ -2689,7 +2718,17 @@ memcached:
   timeout: 500ms
   # -- Enable consistent hashing for cache
   consistentHash: true
-  # -- Additional CLI args for memcached
+  # -- Memory for cached items in MB, passed as `-m` (memcached's own default is 64). Also sizes `resources` with `deriveResources`. False omits the flag
+  allocatedMemory: 1024
+  # -- Derive `resources` from `allocatedMemory` and `allocatedCPU` when `resources` is empty, as the loki chart does by default
+  deriveResources: false
+  # -- CPU request, in cores or millicores, for derived `resources`. False omits it
+  allocatedCPU: 500m
+  # -- Maximum item size in MB, passed as `-I` and as Tempo's `max_item_size` (memcached's own default is 1). A whole number, at most half of allocatedMemory. False omits both
+  maxItemMemory: 5
+  # -- Maximum simultaneous connections, passed as `-c` (memcached's own default is 1024). False omits the flag
+  connectionLimit: 4096
+  # -- Additional CLI args for memcached. The sizing flags -m, -I and -c are rejected here, use the keys above
   extraArgs: []
   # -- Toleration for memcached pods
   tolerations: []
@@ -2701,7 +2740,7 @@ memcached:
   podLabels: {}
   # -- Annotations for memcached pods
   podAnnotations: {}
-  # -- Resource requests and limits for memcached
+  # -- Resource requests and limits for memcached. When empty and `deriveResources` is true, derived as in the loki chart: memory request and limit of round(1.2 * allocatedMemory)Mi and a CPU request of `allocatedCPU`
   resources: {}
   # -- topologySpread for memcached pods. Passed through `tpl` and, thus, to be configured as string
   # @default -- Defaults to allow skew no more than 1 node per AZ
@@ -2789,6 +2828,24 @@ memcachedExporter:
   resources: {}
   # -- Additional CLI args for the memcached exporter
   extraArgs: []
+  # -- Liveness probe for the memcached exporter container. Set `enabled: false` to disable it.
+  livenessProbe:
+    httpGet:
+      path: /metrics
+      port: http-metrics
+    initialDelaySeconds: 30
+    periodSeconds: 10
+    timeoutSeconds: 5
+    failureThreshold: 3
+  # -- Readiness probe for the memcached exporter container. Set `enabled: false` to disable it.
+  readinessProbe:
+    httpGet:
+      path: /metrics
+      port: http-metrics
+    initialDelaySeconds: 5
+    periodSeconds: 5
+    timeoutSeconds: 3
+    failureThreshold: 3
 
 # -- Configuration for a dedicated memcached cluster for the bloom cache role.
 # When enabled, bloom cache is served by its own memcached StatefulSet.
@@ -2804,7 +2861,17 @@ memcachedBloom:
   timeout: 500ms
   # -- Enable consistent hashing for bloom cache
   consistentHash: true
-  # -- Additional CLI args for memcached
+  # -- Memory for cached items in MB, passed as `-m` (memcached's own default is 64). Also sizes `resources` with `deriveResources`. False omits the flag
+  allocatedMemory: 1024
+  # -- Derive `resources` from `allocatedMemory` and `allocatedCPU` when `resources` is empty, as the loki chart does by default
+  deriveResources: false
+  # -- CPU request, in cores or millicores, for derived `resources`. False omits it
+  allocatedCPU: 500m
+  # -- Maximum item size in MB, passed as `-I` and as Tempo's `max_item_size` (memcached's own default is 1). A whole number, at most half of allocatedMemory. False omits both
+  maxItemMemory: 5
+  # -- Maximum simultaneous connections, passed as `-c` (memcached's own default is 1024). False omits the flag
+  connectionLimit: 4096
+  # -- Additional CLI args for memcached. The sizing flags -m, -I and -c are rejected here, use the keys above
   extraArgs: []
   # -- Tolerations for memcached-bloom pods
   tolerations: []
@@ -2816,7 +2883,7 @@ memcachedBloom:
   podLabels: {}
   # -- Annotations for memcached-bloom pods
   podAnnotations: {}
-  # -- Resource requests and limits for memcached-bloom
+  # -- Resource requests and limits for memcached-bloom. When empty and `deriveResources` is true, derived as in the loki chart: memory request and limit of round(1.2 * allocatedMemory)Mi and a CPU request of `allocatedCPU`
   resources: {}
   # -- topologySpread for memcached-bloom pods. Passed through `tpl` and, thus, to be configured as string
   # @default -- Defaults to allow skew no more than 1 node per AZ
@@ -2847,6 +2914,8 @@ memcachedBloom:
   podDisruptionBudget:
     # -- Enable PodDisruptionBudget for memcached-bloom
     enabled: true
+    # -- Set unhealthyPodEvictionPolicy for the memcached-bloom PodDisruptionBudget. Requires Kubernetes 1.27+.
+    unhealthyPodEvictionPolicy: ""
   # -- Pod Disruption Budget maxUnavailable
   maxUnavailable: 1
   # -- Init containers for the memcached-bloom pod
@@ -2891,7 +2960,17 @@ memcachedParquetFooter:
   timeout: 500ms
   # -- Enable consistent hashing for parquet-footer cache
   consistentHash: true
-  # -- Additional CLI args for memcached
+  # -- Memory for cached items in MB, passed as `-m` (memcached's own default is 64). Also sizes `resources` with `deriveResources`. False omits the flag
+  allocatedMemory: 1024
+  # -- Derive `resources` from `allocatedMemory` and `allocatedCPU` when `resources` is empty, as the loki chart does by default
+  deriveResources: false
+  # -- CPU request, in cores or millicores, for derived `resources`. False omits it
+  allocatedCPU: 500m
+  # -- Maximum item size in MB, passed as `-I` and as Tempo's `max_item_size` (memcached's own default is 1). A whole number, at most half of allocatedMemory. False omits both
+  maxItemMemory: 5
+  # -- Maximum simultaneous connections, passed as `-c` (memcached's own default is 1024). False omits the flag
+  connectionLimit: 4096
+  # -- Additional CLI args for memcached. The sizing flags -m, -I and -c are rejected here, use the keys above
   extraArgs: []
   # -- Tolerations for memcached-parquet-footer pods
   tolerations: []
@@ -2903,7 +2982,7 @@ memcachedParquetFooter:
   podLabels: {}
   # -- Annotations for memcached-parquet-footer pods
   podAnnotations: {}
-  # -- Resource requests and limits for memcached-parquet-footer
+  # -- Resource requests and limits for memcached-parquet-footer. When empty and `deriveResources` is true, derived as in the loki chart: memory request and limit of round(1.2 * allocatedMemory)Mi and a CPU request of `allocatedCPU`
   resources: {}
   # -- topologySpread for memcached-parquet-footer pods. Passed through `tpl` and, thus, to be configured as string
   # @default -- Defaults to allow skew no more than 1 node per AZ
@@ -2934,6 +3013,8 @@ memcachedParquetFooter:
   podDisruptionBudget:
     # -- Enable PodDisruptionBudget for memcached-parquet-footer
     enabled: true
+    # -- Set unhealthyPodEvictionPolicy for the memcached-parquet-footer PodDisruptionBudget. Requires Kubernetes 1.27+.
+    unhealthyPodEvictionPolicy: ""
   # -- Pod Disruption Budget maxUnavailable
   maxUnavailable: 1
   # -- Init containers for the memcached-parquet-footer pod
@@ -2978,7 +3059,17 @@ memcachedFrontendSearch:
   timeout: 500ms
   # -- Enable consistent hashing for frontend-search cache
   consistentHash: true
-  # -- Additional CLI args for memcached
+  # -- Memory for cached items in MB, passed as `-m` (memcached's own default is 64). Also sizes `resources` with `deriveResources`. False omits the flag
+  allocatedMemory: 1024
+  # -- Derive `resources` from `allocatedMemory` and `allocatedCPU` when `resources` is empty, as the loki chart does by default
+  deriveResources: false
+  # -- CPU request, in cores or millicores, for derived `resources`. False omits it
+  allocatedCPU: 500m
+  # -- Maximum item size in MB, passed as `-I` and as Tempo's `max_item_size` (memcached's own default is 1). A whole number, at most half of allocatedMemory. False omits both
+  maxItemMemory: 5
+  # -- Maximum simultaneous connections, passed as `-c` (memcached's own default is 1024). False omits the flag
+  connectionLimit: 4096
+  # -- Additional CLI args for memcached. The sizing flags -m, -I and -c are rejected here, use the keys above
   extraArgs: []
   # -- Tolerations for memcached-frontend-search pods
   tolerations: []
@@ -2990,7 +3081,7 @@ memcachedFrontendSearch:
   podLabels: {}
   # -- Annotations for memcached-frontend-search pods
   podAnnotations: {}
-  # -- Resource requests and limits for memcached-frontend-search
+  # -- Resource requests and limits for memcached-frontend-search. When empty and `deriveResources` is true, derived as in the loki chart: memory request and limit of round(1.2 * allocatedMemory)Mi and a CPU request of `allocatedCPU`
   resources: {}
   # -- topologySpread for memcached-frontend-search pods. Passed through `tpl` and, thus, to be configured as string
   # @default -- Defaults to allow skew no more than 1 node per AZ
@@ -3021,6 +3112,8 @@ memcachedFrontendSearch:
   podDisruptionBudget:
     # -- Enable PodDisruptionBudget for memcached-frontend-search
     enabled: true
+    # -- Set unhealthyPodEvictionPolicy for the memcached-frontend-search PodDisruptionBudget. Requires Kubernetes 1.27+.
+    unhealthyPodEvictionPolicy: ""
   # -- Pod Disruption Budget maxUnavailable
   maxUnavailable: 1
   # -- Init containers for the memcached-frontend-search pod
@@ -3044,6 +3137,109 @@ memcachedFrontendSearch:
     failureThreshold: 6
     successThreshold: 1
   # -- configuration for liveness probe for memcached-frontend-search statefulset
+  livenessProbe:
+    initialDelaySeconds: 30
+    periodSeconds: 10
+    timeoutSeconds: 5
+    failureThreshold: 6
+    successThreshold: 1
+
+# -- Configuration for a dedicated memcached cluster for the parquet-page cache role.
+# When enabled, parquet-page cache is served by its own memcached StatefulSet.
+# Image is shared with the main `memcached` section.
+# Unlike the other roles, parquet-page never falls back to the shared cluster: pages are only
+# cached when this section is enabled. Tempo caches every backend read up to
+# `storage.trace.search.read_buffer_size_bytes` (1 MiB by default) under this role, so pages
+# are much larger and far more numerous than footers or blooms.
+memcachedParquetPage:
+  # -- Enable a dedicated memcached cluster for the parquet-page cache role
+  enabled: false
+  # -- Annotations for the memcached-parquet-page StatefulSet
+  annotations: {}
+  # -- Number of replicas for the parquet-page memcached StatefulSet
+  replicas: 1
+  # -- Timeout for parquet-page cache operations
+  timeout: 500ms
+  # -- Enable consistent hashing for parquet-page cache
+  consistentHash: true
+  # -- Memory for cached items in MB, passed as `-m` (memcached's own default is 64). Also sizes `resources` with `deriveResources`. False omits the flag
+  allocatedMemory: 1024
+  # -- Derive `resources` from `allocatedMemory` and `allocatedCPU` when `resources` is empty, as the loki chart does by default
+  deriveResources: false
+  # -- CPU request, in cores or millicores, for derived `resources`. False omits it
+  allocatedCPU: 500m
+  # -- Maximum item size in MB, passed as `-I` and as Tempo's `max_item_size` (memcached's own default is 1). A whole number, at most half of allocatedMemory. False omits both
+  maxItemMemory: 5
+  # -- Maximum simultaneous connections, passed as `-c` (memcached's own default is 1024). False omits the flag
+  connectionLimit: 4096
+  # -- Additional CLI args for memcached. The sizing flags -m, -I and -c are rejected here, use the keys above
+  extraArgs: []
+  # -- Tolerations for memcached-parquet-page pods
+  tolerations: []
+  # -- Environment variables to add to memcached-parquet-page pods
+  extraEnv: []
+  # -- Environment variables from secrets or configmaps to add to memcached-parquet-page pods
+  extraEnvFrom: []
+  # -- Labels for memcached-parquet-page pods
+  podLabels: {}
+  # -- Annotations for memcached-parquet-page pods
+  podAnnotations: {}
+  # -- Resource requests and limits for memcached-parquet-page. When empty and `deriveResources` is true, derived as in the loki chart: memory request and limit of round(1.2 * allocatedMemory)Mi and a CPU request of `allocatedCPU`
+  resources: {}
+  # -- topologySpread for memcached-parquet-page pods. Passed through `tpl` and, thus, to be configured as string
+  # @default -- Defaults to allow skew no more than 1 node per AZ
+  topologySpreadConstraints: |
+    - maxSkew: 1
+      topologyKey: topology.kubernetes.io/zone
+      whenUnsatisfiable: ScheduleAnyway
+      labelSelector:
+        matchLabels:
+          {{- include "tempo.selectorLabels" (dict "ctx" . "component" "memcached-parquet-page") | nindent 6 }}
+  # -- Affinity for memcached-parquet-page pods. Passed through `tpl` and, thus, to be configured as string
+  # @default -- Hard node and soft zone anti-affinity
+  affinity: |
+    podAntiAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:
+        - labelSelector:
+            matchLabels:
+              {{- include "tempo.selectorLabels" (dict "ctx" . "component" "memcached-parquet-page") | nindent 10 }}
+          topologyKey: kubernetes.io/hostname
+      preferredDuringSchedulingIgnoredDuringExecution:
+        - weight: 100
+          podAffinityTerm:
+            labelSelector:
+              matchLabels:
+                {{- include "tempo.selectorLabels" (dict "ctx" . "component" "memcached-parquet-page") | nindent 12 }}
+            topologyKey: topology.kubernetes.io/zone
+  # -- Pod Disruption Budget configuration
+  podDisruptionBudget:
+    # -- Enable PodDisruptionBudget for memcached-parquet-page
+    enabled: true
+    # -- Set unhealthyPodEvictionPolicy for the memcached-parquet-page PodDisruptionBudget. Requires Kubernetes 1.27+.
+    unhealthyPodEvictionPolicy: ""
+  # -- Pod Disruption Budget maxUnavailable
+  maxUnavailable: 1
+  # -- Init containers for the memcached-parquet-page pod
+  initContainers: []
+  # -- Containers to add to the memcached-parquet-page pods
+  extraContainers: []
+  # -- Extra volume mounts for memcached-parquet-page pods
+  extraVolumeMounts: []
+  # -- Extra volumes for memcached-parquet-page StatefulSet
+  extraVolumes: []
+  service:
+    # -- Annotations for memcached-parquet-page service
+    annotations: {}
+  # -- configuration for readiness probe for memcached-parquet-page statefulset
+  readinessProbe:
+    tcpSocket:
+      port: client
+    initialDelaySeconds: 5
+    periodSeconds: 5
+    timeoutSeconds: 3
+    failureThreshold: 6
+    successThreshold: 1
+  # -- configuration for liveness probe for memcached-parquet-page statefulset
   livenessProbe:
     initialDelaySeconds: 30
     periodSeconds: 10
@@ -3211,9 +3407,9 @@ gateway:
     # -- Optional list of imagePullSecrets. Overrides `global.image.pullSecrets`
     pullSecrets: []
     # -- The gateway image repository
-    repository: nginxinc/nginx-unprivileged
+    repository: nginx/nginx-unprivileged
     # -- The gateway image tag
-    tag: 1.31-alpine
+    tag: 1.31.10-alpine3.24
     # -- The gateway image pull policy
     pullPolicy: IfNotPresent
   # -- The name of the PriorityClass for gateway pods
